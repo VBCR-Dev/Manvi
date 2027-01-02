@@ -530,13 +530,12 @@ func (r *Registry) runVerifyCommand(ctx context.Context, command string, report 
 
 	var advisory execAdvisory
 	ran := r.runUnifiedCommand(ctx, command, unifiedExecOpts{
-		leasePriority:      "gate",
-		leaseHolder:        "manvi:verify",
-		forgePriority:      forgeOffloadPriorityInteractive,
-		forgeSplitPriority: forgeOffloadPriorityInteractive,
-		localTimeout:       verifyCommandTimeout,
-		offloadTimeout:     offloadTimeout,
-		advisory:           &advisory,
+		leasePriority:  "gate",
+		leaseHolder:    "manvi:verify",
+		forgePriority:  forgeOffloadPriorityVerify,
+		localTimeout:   verifyCommandTimeout,
+		offloadTimeout: offloadTimeout,
+		advisory:       &advisory,
 	})
 	report.Degraded = append(report.Degraded, ran.leaseNotes...)
 	// A capped run is not the run the operator configured, so the cap is

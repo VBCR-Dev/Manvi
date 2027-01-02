@@ -572,6 +572,63 @@ func TestForgeRouteEnvForwardsValidatedSSHAuthSock(t *testing.T) {
 	}
 }
 
+func newForgeExecRegistry(t *testing.T, fakeBin string, offloadTimeout time.Duration) *Registry {
+	t.Helper()
+	root := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-q"}, {"config", "user.email", "h@test"}, {"config", "user.name", "h"},
+	} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "seed.txt"), []byte("seed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "."}, {"commit", "-qm", "seed"}} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	regFlags := flags.New()
+	if err := flags.DefineHarnessFlags(regFlags); err != nil {
+		t.Fatal(err)
+	}
+	if err := regFlags.LoadConfig(map[string]string{flags.HarnessPosture: flags.PostureDev}); err != nil {
+		t.Fatal(err)
+	}
+	g, err := gate.New(regFlags, root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Registry{
+		deps: Deps{
+			Gate:                g,
+			Root:                root,
+			ForgeRouteBin:       fakeBin,
+			ForgeOffloadTimeout: offloadTimeout,
+		},
+		session: &Session{},
+	}
+}
+
+func forgeExecCall(t *testing.T, reg *Registry, command string) tools.Result {
+	t.Helper()
+	raw, err := json.Marshal(map[string]string{"command": command})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reg.execCommand(context.Background(), tools.Call{
+		ID:        "test-1",
+		Name:      "devcouncil_exec_command",
+		Arguments: raw,
+	})
+}
+
 func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 	t.Run("timeout resolution order", func(t *testing.T) {
 		t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", "")
@@ -612,63 +669,6 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 		t.Skip("shell script fakes require unix")
 	}
 
-	newExecReg := func(t *testing.T, fakeBin string, offloadTimeout time.Duration) *Registry {
-		t.Helper()
-		root := t.TempDir()
-		for _, args := range [][]string{
-			{"init", "-q"}, {"config", "user.email", "h@test"}, {"config", "user.name", "h"},
-		} {
-			cmd := exec.CommandContext(t.Context(), "git", args...)
-			cmd.Dir = root
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("git %v: %v %s", args, err, out)
-			}
-		}
-		if err := os.WriteFile(filepath.Join(root, "seed.txt"), []byte("seed\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		for _, args := range [][]string{{"add", "."}, {"commit", "-qm", "seed"}} {
-			cmd := exec.CommandContext(t.Context(), "git", args...)
-			cmd.Dir = root
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("git %v: %v %s", args, err, out)
-			}
-		}
-		regFlags := flags.New()
-		if err := flags.DefineHarnessFlags(regFlags); err != nil {
-			t.Fatal(err)
-		}
-		if err := regFlags.LoadConfig(map[string]string{flags.HarnessPosture: flags.PostureDev}); err != nil {
-			t.Fatal(err)
-		}
-		g, err := gate.New(regFlags, root, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return &Registry{
-			deps: Deps{
-				Gate:                g,
-				Root:                root,
-				ForgeRouteBin:       fakeBin,
-				ForgeOffloadTimeout: offloadTimeout,
-			},
-			session: &Session{},
-		}
-	}
-
-	execCall := func(t *testing.T, reg *Registry, command string) tools.Result {
-		t.Helper()
-		raw, err := json.Marshal(map[string]string{"command": command})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return reg.execCommand(context.Background(), tools.Call{
-			ID:        "test-1",
-			Name:      "devcouncil_exec_command",
-			Arguments: raw,
-		})
-	}
-
 	t.Run("execCommand enforces configurable offload timeout and reports active duration", func(t *testing.T) {
 		fakeBin := filepath.Join(t.TempDir(), "forge-route-slow")
 		if err := writeForegroundForgeRoute(fakeBin, []byte("#!/bin/sh\necho starting-offload\nsleep 10\n")); err != nil {
@@ -676,9 +676,9 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
 		t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", "250ms")
-		reg := newExecReg(t, fakeBin, 0)
+		reg := newForgeExecRegistry(t, fakeBin, 0)
 
-		res := execCall(t, reg, "go test ./...")
+		res := forgeExecCall(t, reg, "go test ./...")
 		if !res.IsError {
 			t.Fatalf("expected timeout error, got success: %s", res.Text)
 		}
@@ -695,9 +695,9 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
 		t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", "soon")
-		reg := newExecReg(t, fakeBin, 0)
+		reg := newForgeExecRegistry(t, fakeBin, 0)
 
-		res := execCall(t, reg, "go test ./...")
+		res := forgeExecCall(t, reg, "go test ./...")
 		if !res.IsError || !strings.Contains(res.Text, "MANVI_FORGE_OFFLOAD_TIMEOUT") {
 			t.Fatalf("want a loud timeout error, got IsError=%v %q", res.IsError, res.Text)
 		}
@@ -706,7 +706,7 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 		}
 
 		// A command that is never offloaded is unaffected by the setting.
-		if res := execCall(t, reg, "echo local"); res.IsError || strings.Contains(res.Text, "MANVI_FORGE_OFFLOAD_TIMEOUT") {
+		if res := forgeExecCall(t, reg, "echo local"); res.IsError || strings.Contains(res.Text, "MANVI_FORGE_OFFLOAD_TIMEOUT") {
 			t.Fatalf("non-offloaded command affected by the offload timeout: %q", res.Text)
 		}
 	})
@@ -718,9 +718,9 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
 		t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", "10m")
-		reg := newExecReg(t, fakeBin, 200*time.Millisecond)
+		reg := newForgeExecRegistry(t, fakeBin, 200*time.Millisecond)
 
-		res := execCall(t, reg, "go test ./...")
+		res := forgeExecCall(t, reg, "go test ./...")
 		if !res.IsError || !strings.Contains(res.Text, "command timed out after 200ms:") {
 			t.Fatalf("expected 200ms timeout error, got IsError=%v text=%q", res.IsError, res.Text)
 		}
@@ -1525,23 +1525,94 @@ func TestForgeOffloadExplicitPriorityFlag(t *testing.T) {
 	if !offloaded || timedOut || runErr != nil || code != 0 || fb != "" {
 		t.Fatalf("interactive offload failed: offloaded=%v code=%d timedOut=%v err=%v fb=%q out=%q", offloaded, code, timedOut, runErr, fb, out)
 	}
-	if !strings.Contains(out, "--priority gate") {
-		t.Fatalf("interactive offload omitted explicit --priority gate: %q", out)
+	if !strings.Contains(out, "--priority adhoc") {
+		t.Fatalf("interactive offload omitted explicit --priority adhoc: %q", out)
 	}
 
-	out, code, timedOut, offloaded, fb, runErr = offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", forgeOffloadPriorityBackground, nil))
+	out, code, timedOut, offloaded, fb, runErr = offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", forgeOffloadPriorityVerify, nil))
 	if !offloaded || timedOut || runErr != nil || code != 0 || fb != "" {
-		t.Fatalf("background offload failed: offloaded=%v code=%d timedOut=%v err=%v fb=%q out=%q", offloaded, code, timedOut, runErr, fb, out)
+		t.Fatalf("verify offload failed: offloaded=%v code=%d timedOut=%v err=%v fb=%q out=%q", offloaded, code, timedOut, runErr, fb, out)
 	}
-	if !strings.Contains(out, "--priority adhoc") {
-		t.Fatalf("background offload omitted explicit --priority adhoc: %q", out)
+	if !strings.Contains(out, "--priority gate") {
+		t.Fatalf("verify offload omitted explicit --priority gate: %q", out)
 	}
 
 	out, code, timedOut, offloaded, fb, runErr = offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
 	if !offloaded || timedOut || runErr != nil || code != 0 || fb != "" {
 		t.Fatalf("default priority offload failed: offloaded=%v code=%d timedOut=%v err=%v fb=%q out=%q", offloaded, code, timedOut, runErr, fb, out)
 	}
-	if !strings.Contains(out, "--priority gate") {
-		t.Fatalf("empty priority offload did not default to explicit --priority gate: %q", out)
+	if !strings.Contains(out, "--priority adhoc") {
+		t.Fatalf("empty priority offload did not default to explicit --priority adhoc: %q", out)
 	}
+}
+
+// An agent's offloaded command is queued at Deps.ForgeOffloadPriority, else
+// FORGE_ROUTE_PRIORITY, else adhoc; a value forge-route would refuse stops it
+// before anything runs. Verification stays at gate whatever they say.
+func TestForgeOffloadPriorityConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", "")
+	argvLog := filepath.Join(t.TempDir(), "argv")
+	fakeBin := filepath.Join(t.TempDir(), "forge-route")
+	if err := writeForegroundForgeRoute(fakeBin, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+argvLog+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	reg := newForgeExecRegistry(t, fakeBin, 0)
+	// offloads returns forge-route's argument lines since the last call.
+	offloads := func(t *testing.T) string {
+		t.Helper()
+		b, err := os.ReadFile(argvLog) //nolint:gosec // a path this test made
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		_ = os.Remove(argvLog)
+		return string(b)
+	}
+
+	for _, tc := range []struct{ name, deps, env, want string }{
+		{"default", "", "", "adhoc"},
+		{"env", "", "ci", "ci"},
+		{"deps over env", "land", "ci", "land"},
+		{"valid deps over invalid env", "gate", "urgent", "gate"},
+		{"invalid env", "", "urgent", ""},
+		{"blank env", "", " ", ""},
+		{"invalid deps over valid env", "High", "ci", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg.deps.ForgeOffloadPriority = tc.deps
+			t.Setenv("FORGE_ROUTE_PRIORITY", tc.env)
+			for _, command := range []string{"go test ./...", "go test ./... && echo done"} {
+				res := forgeExecCall(t, reg, command)
+				ran := offloads(t)
+				if tc.want == "" {
+					if !res.IsError || !strings.Contains(res.Text, "is not one of land, ci, gate, adhoc, prewarm") || ran != "" {
+						t.Fatalf("%q: want a refusal before forge-route runs, got IsError=%v %q, forge-route ran with %q", command, res.IsError, res.Text, ran)
+					}
+					continue
+				}
+				if res.IsError || !strings.Contains(ran, "--priority "+tc.want+" ") {
+					t.Fatalf("%q: want --priority %s, got %q (IsError=%v %q)", command, tc.want, ran, res.IsError, res.Text)
+				}
+			}
+			if res := forgeExecCall(t, reg, "echo local"); res.IsError {
+				t.Fatalf("a command that is not offloaded was affected: %q", res.Text)
+			}
+			if got := reg.VerifyPaths(t.Context(), nil, "go test ./...", Baseline{}); got.Verdict != VerdictPassed {
+				t.Fatalf("verify verdict = %q, degraded %v", got.Verdict, got.Degraded)
+			}
+			if ran := offloads(t); !strings.Contains(ran, "--priority gate ") {
+				t.Fatalf("verification was offloaded with %q, want --priority gate", ran)
+			}
+		})
+	}
+
+	t.Run("forwarded to the probe", func(t *testing.T) {
+		t.Setenv("FORGE_ROUTE_PRIORITY", "ci")
+		if env := ForgeRouteProbeEnv(t.TempDir()); !slices.Contains(env, "FORGE_ROUTE_PRIORITY=ci") {
+			t.Fatalf("probe environment lacks FORGE_ROUTE_PRIORITY: %v", env)
+		}
+	})
 }

@@ -83,6 +83,7 @@ var forgeRouteEnvAllowlist = []string{
 	"FORGE_SCHED_REMOTE_BASE",
 	"FORGE_SCHED_REPO_CONFIG",
 	"FORGE_ROUTE_FORCE",
+	"FORGE_ROUTE_PRIORITY",
 	"FORGE_ROUTE_PRESSURE_THRESHOLD",
 	"FORGE_ROUTE_LOAD1_PER_CPU_THRESHOLD",
 	"FORGE_ROUTE_SWAP_MIB_THRESHOLD",
@@ -419,12 +420,36 @@ func sanitizeForgeJobID(raw string) string {
 	return sanitizeAdvisoryLine(trimmed)
 }
 
-// The priorities an offload is queued at: "gate" for a command somebody is
-// waiting on, "adhoc" for the Forge phase of a split one.
+// The priorities an offload is queued at unless the operator sets another for
+// agent commands: "adhoc" for those, so that they wait behind verification,
+// which is always queued at "gate".
 const (
-	forgeOffloadPriorityInteractive = "gate"
-	forgeOffloadPriorityBackground  = "adhoc"
+	forgeOffloadPriorityInteractive = "adhoc"
+	forgeOffloadPriorityVerify      = "gate"
 )
+
+// forgeRoutePriorityEnv is forge-route's own variable for its default priority.
+const forgeRoutePriorityEnv = "FORGE_ROUTE_PRIORITY"
+
+// forgePriorities are the values forge-route accepts, highest first.
+var forgePriorities = []string{"land", "ci", "gate", "adhoc", "prewarm"}
+
+// forgeOffloadPriority returns the priority an agent's command is offloaded at:
+// Deps.ForgeOffloadPriority if set, else FORGE_ROUTE_PRIORITY, else adhoc. A set
+// value forge-route would refuse is an error, never a silent fallback.
+func (r *Registry) forgeOffloadPriority() (string, error) {
+	name, value := "ForgeOffloadPriority", r.deps.ForgeOffloadPriority
+	if value == "" {
+		name, value = forgeRoutePriorityEnv, os.Getenv(forgeRoutePriorityEnv)
+	}
+	if value == "" {
+		return forgeOffloadPriorityInteractive, nil
+	}
+	if !slices.Contains(forgePriorities, value) {
+		return "", fmt.Errorf("%s=%q is not one of %s", name, value, strings.Join(forgePriorities, ", "))
+	}
+	return value, nil
+}
 
 // tryForgeOffload attempts to offload an eligible heavy build/test command via
 // forge-route after EvaluateCommand, EvaluateRedirectsOpsInRoot, and guardBegin
