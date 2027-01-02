@@ -50,9 +50,16 @@ def make_fake_dcverify(tmp: Path, healthy: bool = True) -> Path:
     return write_exec(tmp / ("dcverify-ok" if healthy else "dcverify-bad"), script)
 
 
-def make_fake_manvibench(tmp: Path, cost_per_ep: float, *, degrade_gated: bool = False) -> Path:
+def make_fake_manvibench(
+    tmp: Path,
+    cost_per_ep: float | None,
+    *,
+    degrade_gated: bool = False,
+    omit_tokens: bool = False,
+    corrupt_episode_json: bool = False,
+) -> Path:
     """Create a fake manvibench executable that records invocations and writes
-    compare.py-compatible episode JSONs + summary.json without touching any network.
+    real EpisodePayload episode JSONs + summary.json without touching any network.
     """
     log_path = tmp / "manvibench_invocations.jsonl"
     script = f"""#!{sys.executable}
@@ -62,6 +69,8 @@ from pathlib import Path
 LOG = Path({str(log_path)!r})
 COST = {cost_per_ep!r}
 DEGRADE_GATED = {degrade_gated!r}
+OMIT_TOKENS = {omit_tokens!r}
+CORRUPT_EPISODE_JSON = {corrupt_episode_json!r}
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--bench-root", default="")
@@ -100,6 +109,21 @@ else:
 cell_dir = Path(args.results_dir) / f"{{slugify(args.model)}}__{{slugify(args.config)}}__{{slugify(args.tag)}}"
 cell_dir.mkdir(parents=True, exist_ok=True)
 
+config_obj = {{
+    "name": args.config,
+    "runner": "manvibench",
+    "provider": args.provider,
+    "devmap_mode": args.devmap_mode,
+    "end_of_turn_check": args.end_of_turn_check,
+    "dcverify_gate": args.dcverify_gate,
+    "post_turn_max_bounces": args.post_turn_max_bounces,
+}}
+protocol_obj = {{
+    "provider": args.provider,
+    "max_steps": args.max_steps,
+    "tasks_dir": args.tasks_dir or args.manifest,
+}}
+
 for i in range(args.repeat):
     rep = args.rep_offset + i
     for idx, t in enumerate(tasks):
@@ -121,6 +145,13 @@ for i in range(args.repeat):
             bounces = 0
 
         wall_s = 10.0 + rep * 0.5 + idx * 0.2 + (0.15 if args.config == "gated" else 0.0)
+        manvi_telemetry = {{
+            "loop": {{
+                "mutated": True,
+                "bounces": bounces,
+                "sensor_verdict": verdict,
+            }}
+        }}
         row = {{
             "task": t,
             "rep": rep,
@@ -131,51 +162,52 @@ for i in range(args.repeat):
             "steps": 4 + (1 if args.config == "gated" else 0),
             "tool_calls": 6,
             "wall_s": wall_s,
-            "prompt_tokens": 2000 + rep * 100,
-            "output_tokens": 500 + rep * 50,
+            "prompt_tokens": None if OMIT_TOKENS else (2000 + rep * 100),
+            "output_tokens": None if OMIT_TOKENS else (500 + rep * 50),
             "cost_usd": COST,
             "tool_errors": 0,
             "devmap_mode": args.devmap_mode,
             "devmap_invocations": 2 if args.devmap_mode == "on" else 0,
             "starved_serving": False,
-            "manvi": {{
-                "loop": {{
-                    "mutated": True,
-                    "bounces": bounces,
-                    "sensor_verdict": verdict,
-                }}
-            }},
+            "manvi": manvi_telemetry,
         }}
-        (cell_dir / f"{{t}}.rep{{rep}}.json").write_text(json.dumps(row, indent=2), encoding="utf-8")
+        payload = {{
+            "model": args.model,
+            "config": config_obj,
+            "task": t,
+            "row": row,
+            "protocol": protocol_obj,
+            "run": {{
+                "tag": args.tag,
+                "rep": rep,
+            }},
+            "verify_output": "",
+            "manvi": manvi_telemetry,
+        }}
+        ep_path = cell_dir / f"{{t}}.rep{{rep}}.json"
+        if CORRUPT_EPISODE_JSON:
+            ep_path.write_text("{{not valid json", encoding="utf-8")
+        else:
+            ep_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 # Rebuild summary.json from all episode JSONs in cell_dir
-rows = []
-for p in sorted(cell_dir.glob("*.rep*.json")):
-    rows.append(json.loads(p.read_text(encoding="utf-8")))
+if not CORRUPT_EPISODE_JSON:
+    rows = []
+    for p in sorted(cell_dir.glob("*.rep*.json")):
+        ep = json.loads(p.read_text(encoding="utf-8"))
+        rows.append(ep["row"] if isinstance(ep.get("row"), dict) else ep)
 
-summary = {{
-    "model": args.model,
-    "config": {{
-        "name": args.config,
-        "runner": "manvibench",
-        "provider": args.provider,
-        "devmap_mode": args.devmap_mode,
-        "end_of_turn_check": args.end_of_turn_check,
-        "dcverify_gate": args.dcverify_gate,
-        "post_turn_max_bounces": args.post_turn_max_bounces,
-    }},
-    "protocol": {{
-        "provider": args.provider,
-        "max_steps": args.max_steps,
-        "tasks_dir": args.tasks_dir or args.manifest,
-    }},
-    "run": {{
-        "tag": args.tag,
-        "repeat": len({{r["rep"] for r in rows}}),
-    }},
-    "rows": rows,
-}}
-(cell_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    summary = {{
+        "model": args.model,
+        "config": config_obj,
+        "protocol": protocol_obj,
+        "run": {{
+            "tag": args.tag,
+            "repeat": len({{r["rep"] for r in rows}}),
+        }},
+        "rows": rows,
+    }}
+    (cell_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 """
     return write_exec(tmp / "fake_manvibench.py", script)
 
@@ -500,6 +532,199 @@ def test_decision_and_cost_units() -> None:
     check("noise-floor gate rejection yields drop", v_nf["verdict"] == "drop", v_nf)
 
 
+def test_episode_payload_unwrap_and_spend_failure_ledger(tmp: Path) -> None:
+    print("unit tests: EpisodePayload unwrap, fallback audit, and fail-closed spend ledger")
+
+    # 1. Nested EpisodePayload spend accounting (reported cost_usd + token_fallback)
+    res_nested = tmp / "nested_spend"
+    cell_nested = res_nested / "claude-sonnet-4-5__gated__nested-tag"
+    cell_nested.mkdir(parents=True)
+    ep1 = {
+        "model": "claude-sonnet-4-5",
+        "config": {"name": "gated"},
+        "task": "t1",
+        "row": {
+            "task": "t1",
+            "rep": 0,
+            "cost_usd": 0.25,
+            "prompt_tokens": 1000,
+            "output_tokens": 200,
+            "manvi": {"loop": {"mutated": True, "bounces": 1, "sensor_verdict": "passed"}},
+        },
+        "protocol": {"provider": "anthropic"},
+        "run": {"tag": "nested-tag", "rep": 0},
+        "manvi": {"loop": {"mutated": True, "bounces": 1, "sensor_verdict": "passed"}},
+    }
+    ep2 = {
+        "model": "claude-sonnet-4-5",
+        "config": {"name": "gated"},
+        "task": "t2",
+        "row": {
+            "task": "t2",
+            "rep": 0,
+            "cost_usd": None,
+            "prompt_tokens": 10000,
+            "output_tokens": 2000,
+            "manvi": {"loop": {"mutated": True, "bounces": 2, "sensor_verdict": "degraded"}},
+        },
+        "protocol": {"provider": "anthropic"},
+        "run": {"tag": "nested-tag", "rep": 0},
+        "manvi": {"loop": {"mutated": True, "bounces": 2, "sensor_verdict": "degraded"}},
+    }
+    (cell_nested / "t1.rep0.json").write_text(json.dumps(ep1), encoding="utf-8")
+    (cell_nested / "t2.rep0.json").write_text(json.dumps(ep2), encoding="utf-8")
+
+    spend, n_eps, sources = cloud_study.measure_repeat_spend(
+        res_nested, "claude-sonnet-4-5", "gated", "nested-tag", 0, "anthropic"
+    )
+    # 0.25 reported + 0.30 token_fallback = 0.55
+    check(
+        "measure_repeat_spend unwraps nested EpisodePayload (reported + token_fallback)",
+        abs(spend - 0.55) < 1e-6 and n_eps == 2 and sources == ["reported", "token_fallback"],
+        (spend, n_eps, sources),
+    )
+
+    # 2. Degraded-episode fallback parsing without summary.json on nested EpisodePayload
+    audit_nested = cloud_study.audit_silent_gate_degradations(cell_nested)
+    check(
+        "audit_silent_gate_degradations unwraps row without summary.json (no rep?)",
+        audit_nested["n_episodes"] == 2
+        and audit_nested["silent_degradations"] == 1
+        and audit_nested["degraded_episodes"] == ["t2.rep0"]
+        and audit_nested["total_bounces"] == 3,
+        audit_nested,
+    )
+
+    # 3. Flat EpisodeRow fallback still works for measure_repeat_spend and audit
+    res_flat = tmp / "flat_spend"
+    cell_flat = res_flat / "claude-sonnet-4-5__gated__flat-tag"
+    cell_flat.mkdir(parents=True)
+    flat_row = {
+        "task": "t_flat",
+        "rep": 1,
+        "cost_usd": 0.42,
+        "prompt_tokens": 500,
+        "output_tokens": 100,
+        "manvi": {"loop": {"mutated": True, "bounces": 2, "sensor_verdict": ""}},
+    }
+    (cell_flat / "t_flat.rep1.json").write_text(json.dumps(flat_row), encoding="utf-8")
+    flat_spend, flat_n, flat_sources = cloud_study.measure_repeat_spend(
+        res_flat, "claude-sonnet-4-5", "gated", "flat-tag", 1, "anthropic"
+    )
+    check(
+        "measure_repeat_spend preserves flat EpisodeRow fallback",
+        abs(flat_spend - 0.42) < 1e-6 and flat_n == 1 and flat_sources == ["reported"],
+        (flat_spend, flat_n, flat_sources),
+    )
+    audit_flat = cloud_study.audit_silent_gate_degradations(cell_flat)
+    check(
+        "audit_silent_gate_degradations preserves flat EpisodeRow fallback",
+        audit_flat["silent_degradations"] == 1
+        and audit_flat["degraded_episodes"] == ["t_flat.rep1"]
+        and audit_flat["total_bounces"] == 2,
+        audit_flat,
+    )
+
+    # 4. Fail-closed PreflightError when nested row lacks both cost_usd and token counts
+    res_missing = tmp / "missing_cost"
+    cell_missing = res_missing / "claude-sonnet-4-5__control__missing-tag"
+    cell_missing.mkdir(parents=True)
+    ep_missing = {
+        "model": "claude-sonnet-4-5",
+        "config": {"name": "control"},
+        "task": "t_bad",
+        "row": {"task": "t_bad", "rep": 0, "cost_usd": None},
+        "protocol": {"provider": "anthropic"},
+        "run": {"tag": "missing-tag", "rep": 0},
+        "manvi": {},
+    }
+    (cell_missing / "t_bad.rep0.json").write_text(json.dumps(ep_missing), encoding="utf-8")
+    missing_err = ""
+    try:
+        cloud_study.measure_repeat_spend(
+            res_missing, "claude-sonnet-4-5", "control", "missing-tag", 0, "anthropic"
+        )
+    except cloud_study.PreflightError as exc:
+        missing_err = str(exc)
+    check(
+        "nested row missing cost_usd and tokens raises PreflightError with task.rep0",
+        "t_bad.rep0" in missing_err and "missing both cost_usd and token counts" in missing_err,
+        missing_err,
+    )
+
+    # 5. End-to-end run_study persists fail-closed ledger on spend accounting error (missing cost+tokens)
+    dcv = make_fake_dcverify(tmp, healthy=True)
+    run_err_dir = tmp / "study1_spend_err"
+    run_err_dir.mkdir()
+    fake_mb_nocost = make_fake_manvibench(run_err_dir, cost_per_ep=None, omit_tokens=True)
+    appr_err = run_err_dir / "approval.json"
+    appr_err.write_text(
+        json.dumps(valid_study1_approval(tag="s1-spend-err-v1", repeat=3, cap_usd=10.0)),
+        encoding="utf-8",
+    )
+    res_err = run_err_dir / "results"
+    r_err = run_cli([
+        "--approval", str(appr_err),
+        "--dcverify-bin", str(dcv),
+        "--results-dir", str(res_err),
+        "--manvibench-bin", str(fake_mb_nocost),
+    ])
+    ledger_err_path = res_err / "s1-spend-err-v1__budget_ledger.json"
+    check(
+        "spend accounting PreflightError exits 1 and writes ledger",
+        r_err.returncode == cloud_study.EXIT_STUDY_FAILED and ledger_err_path.is_file(),
+        f"rc={r_err.returncode} stderr={r_err.stderr}",
+    )
+    if ledger_err_path.is_file():
+        ledger_err = json.loads(ledger_err_path.read_text(encoding="utf-8"))
+        check(
+            "ledger records status=spend_accounting_failed and sanitized halted_reason",
+            ledger_err["status"] == "spend_accounting_failed"
+            and isinstance(ledger_err["halted_reason"], str)
+            and "missing both cost_usd and token counts" in ledger_err["halted_reason"]
+            and str(tmp) not in ledger_err["halted_reason"],
+            ledger_err,
+        )
+    inv_err = [
+        json.loads(line)
+        for line in (run_err_dir / "manvibench_invocations.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    check("spend accounting error halts after 1st run without launching further runs", len(inv_err) == 1, len(inv_err))
+
+    # 6. End-to-end run_study persists fail-closed ledger on corrupt episode JSON
+    run_corrupt_dir = tmp / "study1_corrupt_json"
+    run_corrupt_dir.mkdir()
+    fake_mb_corrupt = make_fake_manvibench(run_corrupt_dir, cost_per_ep=0.10, corrupt_episode_json=True)
+    appr_corrupt = run_corrupt_dir / "approval.json"
+    appr_corrupt.write_text(
+        json.dumps(valid_study1_approval(tag="s1-corrupt-v1", repeat=3, cap_usd=10.0)),
+        encoding="utf-8",
+    )
+    res_corrupt = run_corrupt_dir / "results"
+    r_corrupt = run_cli([
+        "--approval", str(appr_corrupt),
+        "--dcverify-bin", str(dcv),
+        "--results-dir", str(res_corrupt),
+        "--manvibench-bin", str(fake_mb_corrupt),
+    ])
+    ledger_corrupt_path = res_corrupt / "s1-corrupt-v1__budget_ledger.json"
+    check(
+        "corrupt episode JSON exits 1 and writes ledger",
+        r_corrupt.returncode == cloud_study.EXIT_STUDY_FAILED and ledger_corrupt_path.is_file(),
+        f"rc={r_corrupt.returncode} stderr={r_corrupt.stderr}",
+    )
+    if ledger_corrupt_path.is_file():
+        ledger_corrupt = json.loads(ledger_corrupt_path.read_text(encoding="utf-8"))
+        check(
+            "corrupt episode JSON records status=spend_accounting_failed and invalid_episode_json",
+            ledger_corrupt["status"] == "spend_accounting_failed"
+            and isinstance(ledger_corrupt["halted_reason"], str)
+            and ledger_corrupt["halted_reason"].startswith("invalid_episode_json:")
+            and str(tmp) not in ledger_corrupt["halted_reason"],
+            ledger_corrupt,
+        )
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="manvi-cloud-study-test-") as td:
         tmp = Path(td)
@@ -507,6 +732,7 @@ def main() -> int:
         test_study1_end_to_end_and_budget_gates(tmp)
         test_study2_separate_approval_and_sha256(tmp)
         test_decision_and_cost_units()
+        test_episode_payload_unwrap_and_spend_failure_ledger(tmp)
     print(f"\n{PASSED} passed, {FAILED} failed")
     return 0 if FAILED == 0 else 1
 

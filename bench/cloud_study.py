@@ -348,6 +348,36 @@ def count_study_tasks(study: str, tasks_dir: Path, manifest_path: Path | None) -
     return len(tasks)
 
 
+def unwrap_episode_row(payload: Any) -> dict[str, Any]:
+    """Unwrap an EpisodeRow from an EpisodePayload object when nested under ``row``.
+
+    Real ``manvibench`` writes ``{task}.rep{n}.json`` as an ``EpisodePayload``
+    whose ``EpisodeRow`` fields (``cost_usd``, ``prompt_tokens``,
+    ``output_tokens``, ``rep``, ``manvi``, etc.) live under ``row``. Flat
+    ``EpisodeRow`` dicts are returned unchanged for backward compatibility.
+    """
+    if not isinstance(payload, dict):
+        raise PreflightError("episode JSON must be a JSON object")
+    row = payload.get("row")
+    if isinstance(row, dict):
+        return row
+    return payload
+
+
+def _sanitize_spend_error(exc: Exception) -> str:
+    """Return a single-line, host-path-free error reason for the spend ledger."""
+    if isinstance(exc, OSError):
+        detail = exc.strerror or type(exc).__name__
+        msg = f"episode_io_error: {detail}"
+    elif isinstance(exc, json.JSONDecodeError):
+        msg = f"invalid_episode_json: {exc.msg}"
+    else:
+        msg = str(exc) or type(exc).__name__
+    msg = " ".join(msg.split())
+    msg = re.sub(r"(?:/[^\s/]+){2,}", "<path>", msg)
+    return msg[:240]
+
+
 def episode_cost_usd(row: dict[str, Any], provider: str) -> tuple[float, str]:
     """Extract episode spend in USD.
 
@@ -416,7 +446,8 @@ def measure_repeat_spend(
     total = 0.0
     sources: list[str] = []
     for ep_path in ep_files:
-        row = json.loads(ep_path.read_text(encoding="utf-8"))
+        payload = json.loads(ep_path.read_text(encoding="utf-8"))
+        row = unwrap_episode_row(payload)
         c, src = episode_cost_usd(row, provider)
         total += c
         sources.append(src)
@@ -437,7 +468,7 @@ def audit_silent_gate_degradations(cell_dir: Path) -> dict[str, Any]:
         rows = list(data.get("rows") or [])
     else:
         for p in sorted(cell_dir.glob("*.rep*.json")):
-            rows.append(json.loads(p.read_text(encoding="utf-8")))
+            rows.append(unwrap_episode_row(json.loads(p.read_text(encoding="utf-8"))))
 
     degraded_episodes: list[str] = []
     total_bounces = 0
@@ -780,9 +811,20 @@ def run_study(args: argparse.Namespace) -> int:
                     )
                     return EXIT_STUDY_FAILED
 
-                run_spend, n_eps, cost_sources = measure_repeat_spend(
-                    results_dir, model, cell_cfg, tag, rep, provider
-                )
+                try:
+                    run_spend, n_eps, cost_sources = measure_repeat_spend(
+                        results_dir, model, cell_cfg, tag, rep, provider
+                    )
+                except (PreflightError, OSError, json.JSONDecodeError) as exc:
+                    reason = _sanitize_spend_error(exc)
+                    ledger["status"] = "spend_accounting_failed"
+                    ledger["halted_reason"] = reason
+                    write_sanitized_ledger(ledger_path, ledger)
+                    print(
+                        f"[cloud_study] spend accounting failed on {cell_cfg} rep {rep}: {reason}",
+                        file=sys.stderr,
+                    )
+                    return EXIT_STUDY_FAILED
                 cumulative_usd += run_spend
                 observed_run_costs.append(run_spend)
                 ledger["runs"].append({
