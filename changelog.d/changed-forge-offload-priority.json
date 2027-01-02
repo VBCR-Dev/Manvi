@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "With `MANVI_FORGE_OFFLOAD` on, an agent's own commands are offloaded at `adhoc` priority instead of `gate`, so they wait behind verification, which stays at `gate`. `FORGE_ROUTE_PRIORITY` (`land`, `ci`, `gate`, `adhoc` or `prewarm`) sets another priority for them and is passed on to `forge-route`; an invalid value refuses the offloaded command before anything runs."
+}

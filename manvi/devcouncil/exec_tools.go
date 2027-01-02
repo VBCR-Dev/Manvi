@@ -134,16 +134,21 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		}}
 	}
 
-	// An offload deadline that is set but invalid fails here, before the ref
-	// snapshot and before anything runs; it applies only to a command that
-	// would actually be offloaded.
+	// An offload deadline or priority that is set but invalid fails here, before
+	// the ref snapshot and before anything runs; both apply only to a command
+	// that would actually be offloaded.
 	var offloadTimeout time.Duration
+	var offloadPriority string
 	if r.willOffload(args.Command) {
 		d, terr := r.forgeOffloadTimeout()
 		if terr != nil {
 			return tools.Errorf("forge offload refused: %v", terr)
 		}
-		offloadTimeout = d
+		prio, perr := r.forgeOffloadPriority()
+		if perr != nil {
+			return tools.Errorf("forge offload refused: %v", perr)
+		}
+		offloadTimeout, offloadPriority = d, prio
 	}
 
 	// The refs as they stand before the shell runs; see refguard.go. A command
@@ -164,14 +169,13 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	const localExecTimeout = 5 * time.Minute
 	var advisory execAdvisory
 	ran := r.runUnifiedCommand(ctx, args.Command, unifiedExecOpts{
-		leasePriority:      "adhoc",
-		leaseHolder:        "manvi:exec",
-		forgePriority:      forgeOffloadPriorityInteractive,
-		forgeSplitPriority: forgeOffloadPriorityBackground,
-		localTimeout:       localExecTimeout,
-		offloadTimeout:     offloadTimeout,
-		artifacts:          artifacts,
-		advisory:           &advisory,
+		leasePriority:  "adhoc",
+		leaseHolder:    "manvi:exec",
+		forgePriority:  offloadPriority,
+		localTimeout:   localExecTimeout,
+		offloadTimeout: offloadTimeout,
+		artifacts:      artifacts,
+		advisory:       &advisory,
 	})
 	if ran.refused != nil {
 		return *ran.refused
@@ -224,14 +228,13 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 
 // unifiedExecOpts is how one caller of runUnifiedCommand wants its command run.
 type unifiedExecOpts struct {
-	leasePriority      string
-	leaseHolder        string
-	forgePriority      string // forge-route --priority for a whole command
-	forgeSplitPriority string // and for the forge phase of a split one
-	localTimeout       time.Duration
-	offloadTimeout     time.Duration    // 0 keeps the command on this machine
-	artifacts          *artifactRequest // nil for none
-	advisory           *execAdvisory    // filled in; never nil
+	leasePriority  string
+	leaseHolder    string
+	forgePriority  string // forge-route --priority
+	localTimeout   time.Duration
+	offloadTimeout time.Duration    // 0 keeps the command on this machine
+	artifacts      *artifactRequest // nil for none
+	advisory       *execAdvisory    // filled in; never nil
 }
 
 // unifiedExecResult is what became of the command. The embedded timeout is the
@@ -388,7 +391,7 @@ func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, phases []cm
 		)
 		if phase.Route == cmdclassify.RouteForge {
 			res.timeout = opts.offloadTimeout
-			off := r.tryForgeOffloadDetailed(offloadCtx, phase.Command, opts.forgeSplitPriority, opts.artifacts)
+			off := r.tryForgeOffloadDetailed(offloadCtx, phase.Command, opts.forgePriority, opts.artifacts)
 			if off.offloaded {
 				res.add(off.artifactOutcome)
 				offloaded = true

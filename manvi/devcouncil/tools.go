@@ -86,6 +86,11 @@ type Deps struct {
 	// MANVI_FORGE_OFFLOAD_TIMEOUT and falls back to 45 minutes. Local
 	// non-offloaded commands keep the 5-minute local timeout.
 	ForgeOffloadTimeout time.Duration
+	// ForgeOffloadPriority is the forge-route --priority of an agent's offloaded
+	// commands: land, ci, gate, adhoc or prewarm. When empty, execCommand reads
+	// FORGE_ROUTE_PRIORITY and falls back to adhoc; any other value refuses the
+	// command. Verification commands are always offloaded at gate.
+	ForgeOffloadPriority string
 	// ForgeOffloadOutput, when non-nil, receives live combined stdout/stderr
 	// chunks from forge-route as bytes arrive. Write errors from this sink are
 	// ignored so a broken consumer never aborts the offloaded run. The bytes are
