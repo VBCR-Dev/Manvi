@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`bench/cloud_study.py` now unwraps `EpisodeRow` from `manvibench`'s nested `EpisodePayload` files during repeat spend accounting and silent-gate-degradation fallback audits (while preserving flat `EpisodeRow` fallback), and records a fail-closed `spend_accounting_failed` status with a sanitized `halted_reason` in `<tag>__budget_ledger.json` if post-run spend accounting fails."
+}
